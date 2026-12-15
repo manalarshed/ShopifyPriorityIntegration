@@ -1,8 +1,5 @@
 const axios = require('axios');
 const cron = require('node-cron');
-const fs = require('fs');
-const path = require('path');
-const FormData = require('form-data');
 
 require('dotenv').config();
 
@@ -79,24 +76,52 @@ async function getShopifyProductBySKU(token, sku) {
   }
 }
 
+function shopifyImageFilename(src) {
+  const parts = (src || '').split('/');
+  return parts[parts.length - 1].split('?')[0];
+}
+
+/** Build the exact image set Priority wants on Shopify for this product. */
+function expectedImagesFromPriority(item) {
+  const expected = []; // { filename, base64 }
+
+  if (item.EXTFILENAME) {
+    expected.push({
+      filename: `${item.PARTNAME}.jpg`,
+      base64: item.EXTFILENAME,
+    });
+  }
+
+  for (const file of item.PARTEXTFILE_SUBFORM || []) {
+    if (!file.EXTFILENAME) continue;
+    const ext = file.SUFFIX || 'jpg';
+    expected.push({
+      filename: `${item.PARTNAME}_${file.EXTFILEDES}.${ext}`,
+      base64: file.EXTFILENAME,
+    });
+  }
+
+  return expected;
+}
+
+async function deleteShopifyImage(token, productId, imageId, filename) {
+  try {
+    await axios.delete(
+      `https://${process.env.SHOPIFY_STORE}/admin/api/2026-04/products/${productId}/images/${imageId}.json`,
+      { headers: { 'X-Shopify-Access-Token': token } }
+    );
+    console.log(`   🗑️ Removed stale image: ${filename} (id ${imageId})`);
+    return true;
+  } catch (err) {
+    console.error(`   ❌ Failed to delete image ${filename}:`, err.response?.data || err.message);
+    return false;
+  }
+}
+
 async function uploadBase64ImageToShopify(token, base64String, filename, productId) {
   try {
     // Remove data URI prefix if present (e.g. "data:image/jpeg;base64,")
     const base64Data = base64String.replace(/^data:image\/\w+;base64,/, '');
-
-    // Convert base64 to buffer
-    const imageBuffer = Buffer.from(base64Data, 'base64');
-
-    // Save temporarily to disk
-    const tempPath = path.join('/tmp', filename);
-    fs.writeFileSync(tempPath, imageBuffer);
-
-    // Upload to Shopify using multipart form
-    const form = new FormData();
-    form.append('file', fs.createReadStream(tempPath), {
-      filename: filename,
-      contentType: 'image/jpeg',
-    });
 
     const response = await axios.post(
       `https://${process.env.SHOPIFY_STORE}/admin/api/2026-04/products/${productId}/images.json`,
@@ -115,15 +140,77 @@ async function uploadBase64ImageToShopify(token, base64String, filename, product
     );
 
     console.log(`   🖼️ Image uploaded: ${response.data.image.src}`);
-
-    // Cleanup temp file
-    fs.unlinkSync(tempPath);
-
     return response.data.image.src;
 
   } catch (err) {
     console.error('   ❌ Image upload failed:', err.response?.data || err.message);
     return null;
+  }
+}
+
+/**
+ * Make Shopify images match Priority exactly:
+ * - upload any Priority image missing in Shopify
+ * - delete any Shopify image that Priority no longer has
+ */
+async function syncProductImages(token, headers, productId, item) {
+  let existingImages = [];
+  try {
+    const imgRes = await axios.get(
+      `https://${process.env.SHOPIFY_STORE}/admin/api/2026-04/products/${productId}/images.json`,
+      { headers }
+    );
+    existingImages = (imgRes.data.images || []).map((img) => ({
+      id: img.id,
+      filename: shopifyImageFilename(img.src),
+    }));
+    console.log(
+      `   🖼️ Existing Shopify images: ${existingImages.map((i) => i.filename).join(', ') || 'none'}`
+    );
+  } catch (err) {
+    console.error('   ⚠️ Could not fetch existing images:', err.message);
+    return;
+  }
+
+  const expected = expectedImagesFromPriority(item);
+  const expectedFilenames = new Set(expected.map((e) => e.filename));
+  console.log(
+    `   🖼️ Priority images: ${expected.map((e) => e.filename).join(', ') || 'none'}`
+  );
+
+  // 1) Delete Shopify images that are not in Priority anymore
+  const stale = existingImages.filter((img) => !expectedFilenames.has(img.filename));
+  if (stale.length === 0) {
+    console.log('   ✅ No stale Shopify images to remove');
+  } else {
+    console.log(`   🗑️ Removing ${stale.length} image(s) not present in Priority...`);
+    for (const img of stale) {
+      await deleteShopifyImage(token, productId, img.id, img.filename);
+      await new Promise((r) => setTimeout(r, 300));
+    }
+  }
+
+  // 2) Upload Priority images that Shopify is missing
+  const remainingFilenames = new Set(
+    existingImages
+      .filter((img) => expectedFilenames.has(img.filename))
+      .map((img) => img.filename)
+  );
+
+  if (expected.length === 0) {
+    console.log('   ⚠️ Priority has no images for this product');
+    return;
+  }
+
+  for (let i = 0; i < expected.length; i++) {
+    const { filename, base64 } = expected[i];
+    if (remainingFilenames.has(filename)) {
+      console.log(`   ⏭️ Image already exists, skipping: ${filename}`);
+      continue;
+    }
+    console.log(`   🖼️ Uploading image ${i + 1}/${expected.length}: ${filename}`);
+    await uploadBase64ImageToShopify(token, base64, filename, productId);
+    await new Promise((r) => setTimeout(r, 300));
   }
 }
 
@@ -209,58 +296,8 @@ async function pushToShopify(token, products) {
     }
 
     if (productId) {
-      // ✅ Get existing images already uploaded to Shopify
-      let existingImageFilenames = [];
-      try {
-        const imgRes = await axios.get(
-          `https://${process.env.SHOPIFY_STORE}/admin/api/2026-04/products/${productId}/images.json`,
-          { headers }
-        );
-        // Extract filenames from Shopify image URLs
-        existingImageFilenames = imgRes.data.images.map(img => {
-          const parts = img.src.split('/');
-          // Remove query params from filename
-          return parts[parts.length - 1].split('?')[0];
-        });
-        console.log(`   🖼️ Existing images: ${existingImageFilenames.join(', ') || 'none'}`);
-      } catch (err) {
-        console.error('   ⚠️ Could not fetch existing images:', err.message);
-      }
-
-      // ✅ Upload main image — skip if already exists
-      if (item.EXTFILENAME) {
-        const mainFilename = `${item.PARTNAME}.jpg`;
-        if (existingImageFilenames.includes(mainFilename)) {
-          console.log(`   ⏭️ Main image already exists, skipping: ${mainFilename}`);
-        } else {
-          console.log(`   🖼️ Uploading main image: ${mainFilename}`);
-          await uploadBase64ImageToShopify(token, item.EXTFILENAME, mainFilename, productId);
-        }
-      } else {
-        console.log(`   ⚠️ No main image found`);
-      }
-
-      // ✅ Upload additional images — skip if already exists
-      const additionalImages = item.PARTEXTFILE_SUBFORM || [];
-      if (additionalImages.length > 0) {
-        console.log(`   🖼️ Processing ${additionalImages.length} additional images...`);
-        for (let i = 0; i < additionalImages.length; i++) {
-          const file = additionalImages[i];
-          if (file.EXTFILENAME) {
-            const ext = file.SUFFIX || 'jpg';
-            const filename = `${item.PARTNAME}_${file.EXTFILEDES}.${ext}`;
-            if (existingImageFilenames.includes(filename)) {
-              console.log(`   ⏭️ Image already exists, skipping: ${filename}`);
-            } else {
-              console.log(`   🖼️ Uploading additional image ${i + 1}: ${filename}`);
-              await uploadBase64ImageToShopify(token, file.EXTFILENAME, filename, productId);
-              await new Promise(r => setTimeout(r, 300));
-            }
-          }
-        }
-      } else {
-        console.log(`   ⚠️ No additional images found`);
-      }
+      // Keep Shopify images identical to Priority (add missing + delete removed)
+      await syncProductImages(token, headers, productId, item);
     }
 
     await new Promise(r => setTimeout(r, 500));
