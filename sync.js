@@ -166,13 +166,18 @@ function shopifyImageFilename(src) {
   return parts[parts.length - 1].split('?')[0];
 }
 
+/** Shopify CDN renames uploads (spaces → underscores). Match that exactly. */
+function sanitizeImageFilename(name) {
+  return String(name || '').replace(/\s+/g, '_');
+}
+
 /** Build the exact image set Priority wants on Shopify for this product. */
 function expectedImagesFromPriority(item) {
   const expected = []; // { filename, base64 }
 
   if (item.EXTFILENAME) {
     expected.push({
-      filename: `${item.PARTNAME}.jpg`,
+      filename: sanitizeImageFilename(`${item.PARTNAME}.jpg`),
       base64: item.EXTFILENAME,
     });
   }
@@ -181,7 +186,7 @@ function expectedImagesFromPriority(item) {
     if (!file.EXTFILENAME) continue;
     const ext = file.SUFFIX || 'jpg';
     expected.push({
-      filename: `${item.PARTNAME}_${file.EXTFILEDES}.${ext}`,
+      filename: sanitizeImageFilename(`${item.PARTNAME}_${file.EXTFILEDES}.${ext}`),
       base64: file.EXTFILENAME,
     });
   }
@@ -234,9 +239,10 @@ async function uploadBase64ImageToShopify(token, base64String, filename, product
 }
 
 /**
- * Make Shopify images match Priority exactly:
- * - upload any Priority image missing in Shopify
- * - delete any Shopify image that Priority no longer has
+ * Make Shopify images match Priority exactly (content + set):
+ * Always delete every Shopify product image, then re-upload Priority's
+ * current set. Skipping by filename left stale bytes on the CDN when
+ * Priority replaced a file but kept the same name.
  */
 async function syncProductImages(token, headers, productId, item) {
   let existingImages = [];
@@ -247,7 +253,7 @@ async function syncProductImages(token, headers, productId, item) {
     );
     existingImages = (imgRes.data.images || []).map((img) => ({
       id: img.id,
-      filename: shopifyImageFilename(img.src),
+      filename: sanitizeImageFilename(shopifyImageFilename(img.src)),
     }));
     console.log(
       `   🖼️ Existing Shopify images: ${existingImages.map((i) => i.filename).join(', ') || 'none'}`
@@ -258,30 +264,22 @@ async function syncProductImages(token, headers, productId, item) {
   }
 
   const expected = expectedImagesFromPriority(item);
-  const expectedFilenames = new Set(expected.map((e) => e.filename));
   console.log(
     `   🖼️ Priority images: ${expected.map((e) => e.filename).join(', ') || 'none'}`
   );
 
-  // 1) Delete Shopify images that are not in Priority anymore
-  const stale = existingImages.filter((img) => !expectedFilenames.has(img.filename));
-  if (stale.length === 0) {
-    console.log('   ✅ No stale Shopify images to remove');
+  // 1) Clear all current Shopify images for this product
+  if (existingImages.length === 0) {
+    console.log('   ✅ No existing Shopify images to clear');
   } else {
-    console.log(`   🗑️ Removing ${stale.length} image(s) not present in Priority...`);
-    for (const img of stale) {
+    console.log(`   🗑️ Replacing ${existingImages.length} Shopify image(s)...`);
+    for (const img of existingImages) {
       await deleteShopifyImage(token, productId, img.id, img.filename);
       await new Promise((r) => setTimeout(r, 300));
     }
   }
 
-  // 2) Upload Priority images that Shopify is missing
-  const remainingFilenames = new Set(
-    existingImages
-      .filter((img) => expectedFilenames.has(img.filename))
-      .map((img) => img.filename)
-  );
-
+  // 2) Upload Priority's current images
   if (expected.length === 0) {
     console.log('   ⚠️ Priority has no images for this product');
     return;
@@ -289,10 +287,6 @@ async function syncProductImages(token, headers, productId, item) {
 
   for (let i = 0; i < expected.length; i++) {
     const { filename, base64 } = expected[i];
-    if (remainingFilenames.has(filename)) {
-      console.log(`   ⏭️ Image already exists, skipping: ${filename}`);
-      continue;
-    }
     console.log(`   🖼️ Uploading image ${i + 1}/${expected.length}: ${filename}`);
     await uploadBase64ImageToShopify(token, base64, filename, productId);
     await new Promise((r) => setTimeout(r, 300));
@@ -420,9 +414,12 @@ async function pushToShopify(token, skuRows) {
       : '📍 Inventory location: unavailable (using product payload fallback)'
   );
 
-  // QTY_ONLY=1 updates quantities only (skips image sync) — useful after image sync already ran.
+  // QTY_ONLY=1 updates quantities only (skips image sync).
+  // IMAGES_ONLY=1 re-uploads images only (skips product field + inventory updates).
   const qtyOnly = process.env.QTY_ONLY === '1';
+  const imagesOnly = process.env.IMAGES_ONLY === '1';
   if (qtyOnly) console.log('▶️ QTY_ONLY mode — skipping image sync');
+  if (imagesOnly) console.log('▶️ IMAGES_ONLY mode — replacing images only');
 
   let ok = 0;
   let failed = 0;
@@ -461,6 +458,22 @@ async function pushToShopify(token, skuRows) {
         } else {
           failed++;
         }
+      } else if (imagesOnly) {
+        const existing = skuIndex.get(sku);
+        if (!existing?.productId) {
+          console.warn(`   ⚠️ [${i + 1}/${skuRows.length}] ${sku} not in Shopify — skip images`);
+          failed++;
+          continue;
+        }
+        const item = await getPriorityProductBySku(sku);
+        if (!item) {
+          console.warn(`   ⚠️ [${i + 1}/${skuRows.length}] ${sku} missing from Priority detail fetch`);
+          failed++;
+          continue;
+        }
+        console.log(`\n🖼️ [${i + 1}/${skuRows.length}] ${item.PARTDES || sku} (SKU: ${sku})`);
+        await syncProductImages(token, headers, existing.productId, item);
+        ok++;
       } else {
         const item = await getPriorityProductBySku(sku);
         if (!item) {
