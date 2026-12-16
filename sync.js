@@ -24,55 +24,140 @@ async function getShopifyToken() {
   return response.data.access_token;
 }
 
-async function getPriorityProducts() {
-
-  const response = await axios.get(
-    `${PRIORITY_BASE_URL}/LOGPART`,{
-      auth: {
-        username: PRIORITY_USERNAME,
-        password: PRIORITY_PAT,
-      },
-      params: {
-        '$filter': "SHOWINWEB eq 'Y'",
-        '$select': 'PARTNAME, PARTDES, VATPRICE, FAMILYDES, ITMT_PARTTYPECODE, ITMT_PARTTYPEDES, ITMT_BALANCE, SPEC1, EXTFILENAME',
-        '$expand': 'PARTTEXT_SUBFORM,PARTEXTFILE_SUBFORM'
-       }
-    }
-  );
-
-  console.log(JSON.stringify(response.data.value, null, 2));
-  return response.data.value;
+async function getPriorityProductSkus() {
+  // Lightweight list without image blobs (those blow Priority's max response size).
+  const response = await axios.get(`${PRIORITY_BASE_URL}/LOGPART`, {
+    auth: {
+      username: PRIORITY_USERNAME,
+      password: PRIORITY_PAT,
+    },
+    params: {
+      $filter: "SHOWINWEB eq 'Y'",
+      $select: 'PARTNAME, PARTDES, ITMT_BALANCE',
+      $orderby: 'PARTNAME',
+    },
+    timeout: 120000,
+  });
+  return response.data.value || [];
 }
 
-async function getShopifyProductBySKU(token, sku) {
-  try {
-    let page_info = null;
-    do {
-      const params = { limit: 250, fields: 'id,variants' };
-      if (page_info) params.page_info = page_info;
+async function getPriorityProductBySku(sku) {
+  const escaped = String(sku).replace(/'/g, "''");
+  const response = await axios.get(`${PRIORITY_BASE_URL}/LOGPART`, {
+    auth: {
+      username: PRIORITY_USERNAME,
+      password: PRIORITY_PAT,
+    },
+    params: {
+      $filter: `SHOWINWEB eq 'Y' and PARTNAME eq '${escaped}'`,
+      $select:
+        'PARTNAME, PARTDES, VATPRICE, FAMILYDES, ITMT_PARTTYPECODE, ITMT_PARTTYPEDES, ITMT_BALANCE, SPEC1, EXTFILENAME',
+      $expand: 'PARTTEXT_SUBFORM,PARTEXTFILE_SUBFORM',
+    },
+    timeout: 180000,
+    maxContentLength: Infinity,
+    maxBodyLength: Infinity,
+  });
+  return (response.data.value || [])[0] || null;
+}
 
-      const res = await axios.get(
-        `https://${process.env.SHOPIFY_STORE}/admin/api/2026-04/products.json`,
-        { headers: { 'X-Shopify-Access-Token': token }, params }
-      );
 
-      for (const product of res.data.products) {
-        for (const variant of product.variants) {
-          if (variant.sku === sku) return { productId: product.id, variantId: variant.id };
-        }
+async function buildShopifySkuIndex(token) {
+  const bySku = new Map();
+  let pageInfo = null;
+  console.log('🛒 Building Shopify SKU index...');
+
+  do {
+    const params = pageInfo
+      ? { limit: 250, page_info: pageInfo }
+      : { limit: 250 };
+    const res = await axios.get(
+      `https://${process.env.SHOPIFY_STORE}/admin/api/2026-04/products.json`,
+      { headers: { 'X-Shopify-Access-Token': token }, params }
+    );
+
+    for (const product of res.data.products) {
+      for (const variant of product.variants || []) {
+        if (!variant.sku) continue;
+        bySku.set(variant.sku, {
+          productId: product.id,
+          variantId: variant.id,
+          inventoryItemId: variant.inventory_item_id,
+        });
       }
+    }
 
-      // Check for next page
-      const linkHeader = res.headers['link'] || '';
-      const nextMatch = linkHeader.match(/<[^>]*page_info=([^&>]+)[^>]*>;\s*rel="next"/);
-      page_info = nextMatch ? nextMatch[1] : null;
+    const linkHeader = res.headers.link || '';
+    const nextMatch = linkHeader.match(/<[^>]*page_info=([^&>]+)[^>]*>;\s*rel="next"/);
+    pageInfo = nextMatch ? nextMatch[1] : null;
+  } while (pageInfo);
 
-    } while (page_info);
+  console.log(`   ✅ Indexed ${bySku.size} SKUs`);
+  return bySku;
+}
 
-    return null;
+async function getPrimaryLocationId(token, skuIndex) {
+  // Prefer locations API when scope allows it.
+  try {
+    const res = await axios.get(
+      `https://${process.env.SHOPIFY_STORE}/admin/api/2026-04/locations.json`,
+      { headers: { 'X-Shopify-Access-Token': token } }
+    );
+    const location = (res.data.locations || []).find((l) => l.active) || res.data.locations?.[0];
+    if (location) return location.id;
   } catch (err) {
-    console.error('❌ Error finding product by SKU:', err.message);
-    return null;
+    console.warn(
+      '⚠️ locations.json unavailable — deriving location from inventory_levels.',
+      err.response?.data?.error || err.message
+    );
+  }
+
+  // Fallback: read location_id from any existing inventory item (needs write_inventory / read inventory levels).
+  for (const entry of skuIndex.values()) {
+    if (!entry.inventoryItemId) continue;
+    try {
+      const res = await axios.get(
+        `https://${process.env.SHOPIFY_STORE}/admin/api/2026-04/inventory_levels.json`,
+        {
+          headers: { 'X-Shopify-Access-Token': token },
+          params: { inventory_item_ids: entry.inventoryItemId },
+        }
+      );
+      const level = res.data.inventory_levels?.[0];
+      if (level?.location_id) return level.location_id;
+    } catch (_) {
+      // try next item
+    }
+  }
+
+  console.warn('⚠️ Could not determine a Shopify location id');
+  return null;
+}
+
+async function setShopifyInventory(token, inventoryItemId, locationId, quantity) {
+  if (!locationId || inventoryItemId == null) return false;
+  try {
+    await axios.post(
+      `https://${process.env.SHOPIFY_STORE}/admin/api/2026-04/inventory_levels/set.json`,
+      {
+        location_id: locationId,
+        inventory_item_id: inventoryItemId,
+        available: quantity,
+      },
+      {
+        headers: {
+          'X-Shopify-Access-Token': token,
+          'Content-Type': 'application/json',
+        },
+      }
+    );
+    return true;
+  } catch (err) {
+    console.warn(
+      `   ⚠️ inventory_levels/set failed:`,
+      err.response?.data || err.message
+    );
+    return false;
   }
 }
 
@@ -214,96 +299,190 @@ async function syncProductImages(token, headers, productId, item) {
   }
 }
 
-async function pushToShopify(token, products) {
+function partText(item) {
+  const sub = item.PARTTEXT_SUBFORM;
+  if (!sub) return '';
+  if (Array.isArray(sub)) return sub[0]?.TEXT || '';
+  return sub.TEXT || '';
+}
+
+async function syncOneProduct(token, headers, skuIndex, locationId, item, index, total) {
+  const qty = item.ITMT_BALANCE != null ? parseInt(item.ITMT_BALANCE, 10) || 0 : 0;
+  console.log(`\n📦 [${index}/${total}] ${item.PARTDES} (SKU: ${item.PARTNAME})`);
+  console.log(`   💰 Price: ${item.VATPRICE}`);
+  console.log(`   📁 Family: ${item.FAMILYDES}`);
+  console.log(`   📦 Balance: ${qty}`);
+  console.log(`   📝 Description: ${partText(item) || 'none'}`);
+
+  const productPayload = {
+    product: {
+      title: item.PARTDES || '',
+      body_html: (() => {
+        const description = partText(item) ? `<p>${partText(item)}</p>` : '';
+        const dimensions = item.SPEC1 ? `<p>מידות מוצר: ${item.SPEC1}</p>` : '';
+        return `${description}${dimensions}`;
+      })(),
+      product_type: item.FAMILYDES || item.ITMT_PARTTYPEDES || '',
+      tags: [item.FAMILYDES, item.ITMT_PARTTYPEDES].filter(Boolean).join(','),
+      variants: [
+        {
+          sku: item.PARTNAME,
+          barcode: item.PARTNAME || '',
+          price: item.VATPRICE ? String(item.VATPRICE) : '0.00',
+          inventory_management: 'shopify',
+          inventory_policy: 'deny',
+        },
+      ],
+      metafields: item.SPEC1
+        ? [
+            {
+              namespace: 'custom',
+              key: 'package_size',
+              value: item.SPEC1,
+              type: 'single_line_text_field',
+            },
+          ]
+        : [],
+    },
+  };
+
+  let productId = null;
+  let inventoryItemId = null;
+
+  try {
+    const existing = skuIndex.get(item.PARTNAME);
+
+    if (existing) {
+      productPayload.product.variants[0].id = existing.variantId;
+      // Fallback path when inventory_levels API is unavailable
+      if (!locationId) {
+        productPayload.product.variants[0].inventory_quantity = qty;
+      }
+      const res = await axios.put(
+        `https://${process.env.SHOPIFY_STORE}/admin/api/2026-04/products/${existing.productId}.json`,
+        productPayload,
+        { headers }
+      );
+      productId = res.data.product.id;
+      inventoryItemId =
+        res.data.product.variants?.[0]?.inventory_item_id || existing.inventoryItemId;
+      console.log(`   🔄 Updated: ${item.PARTDES} (${productId})`);
+    } else {
+      productPayload.product.variants[0].inventory_quantity = qty;
+      const res = await axios.post(
+        `https://${process.env.SHOPIFY_STORE}/admin/api/2026-04/products.json`,
+        productPayload,
+        { headers }
+      );
+      productId = res.data.product.id;
+      const variant = res.data.product.variants?.[0];
+      inventoryItemId = variant?.inventory_item_id || null;
+      if (variant?.sku) {
+        skuIndex.set(variant.sku, {
+          productId,
+          variantId: variant.id,
+          inventoryItemId,
+        });
+      }
+      console.log(`   ✅ Created: ${item.PARTDES} (${productId})`);
+    }
+
+    if (locationId && inventoryItemId != null) {
+      const setOk = await setShopifyInventory(token, inventoryItemId, locationId, qty);
+      if (setOk) console.log(`   📦 Inventory set to ${qty}`);
+    } else if (!locationId) {
+      console.log(`   📦 Inventory requested via product payload: ${qty}`);
+    }
+  } catch (err) {
+    console.error(`   ❌ Failed product upsert: ${item.PARTDES}`);
+    console.error('   Status:', err.response?.status);
+    console.error('   Error:', JSON.stringify(err.response?.data, null, 2));
+  }
+
+  if (productId) {
+    await syncProductImages(token, headers, productId, item);
+  }
+}
+
+async function pushToShopify(token, skuRows) {
   const headers = {
     'X-Shopify-Access-Token': token,
     'Content-Type': 'application/json',
   };
 
-  console.log(`\n🚀 Syncing ${products.length} products to Shopify...\n`);
+  console.log(`\n🚀 Syncing ${skuRows.length} products to Shopify...\n`);
 
-  for (const item of products) {
-    console.log(`📦 Processing: ${item.PARTDES} (SKU: ${item.PARTNAME})`);
-    console.log(`   💰 Price: ${item.VATPRICE}`);
-    console.log(`   📁 Family: ${item.FAMILYDES}`);
-    console.log(`   📦 Balance: ${item.ITMT_BALANCE}`);
-    console.log(`   🌐 ShowInWeb: ${item.SHOWINWEB}`);
-    console.log(`   📝 Description: ${item.PARTTEXT_SUBFORM?.TEXT || 'none'}`);
+  const skuIndex = await buildShopifySkuIndex(token);
+  const locationId = await getPrimaryLocationId(token, skuIndex);
+  console.log(
+    locationId
+      ? `📍 Inventory location: ${locationId}`
+      : '📍 Inventory location: unavailable (using product payload fallback)'
+  );
 
-    const productPayload = {
-      product: {
-        title: item.PARTDES || '',
-        // ✅ Insert description from PARTTEXT_SUBFORM
-        body_html: (() => {
-          const description = item.PARTTEXT_SUBFORM?.TEXT ? `<p>${item.PARTTEXT_SUBFORM.TEXT}</p>` : '';
-          const dimensions = item.SPEC1 ? `<p>מידות מוצר: ${item.SPEC1}</p>` : '';
-          return `${description}${dimensions}`;
-        })(),
+  // QTY_ONLY=1 updates quantities only (skips image sync) — useful after image sync already ran.
+  const qtyOnly = process.env.QTY_ONLY === '1';
+  if (qtyOnly) console.log('▶️ QTY_ONLY mode — skipping image sync');
 
-        product_type: item.FAMILYDES || item.ITMT_PARTTYPEDES || '',
-        tags: [item.FAMILYDES, item.ITMT_PARTTYPEDES].filter(Boolean).join(','),
-        variants: [
-          {
-            sku: item.PARTNAME,
-            barcode: item.PARTNAME || '',  // ✅ Barcode = SKU
-            price: item.VATPRICE ? String(item.VATPRICE) : '0.00',
-            inventory_quantity: item.ITMT_BALANCE ? parseInt(item.ITMT_BALANCE) : 0,
-            // ✅ Track inventory if balance > 0
-            inventory_management: item.ITMT_BALANCE && parseInt(item.ITMT_BALANCE) > 0 ? 'shopify' : null,
-            inventory_policy: 'deny', // stop selling when out of stock
-          }
-        ],// ✅ Add SPEC1 as metafield
-         metafields: item.SPEC1 ? [
-           {
-             namespace: 'custom',
-             key: 'package_size',
-             value: item.SPEC1,
-             type: 'single_line_text_field',
-           }
-         ] : [],
-      }
-    };
-
-    let productId = null;
-
-    try {
-      const existing = await getShopifyProductBySKU(token, item.PARTNAME);
-
-      if (existing) {
-        // UPDATE
-        const res = await axios.put(
-          `https://${process.env.SHOPIFY_STORE}/admin/api/2026-04/products/${existing.productId}.json`,
-          productPayload,
-          { headers }
-        );
-        productId = res.data.product.id;
-        console.log(`   🔄 Updated: ${item.PARTDES} (${productId})`);
-      } else {
-        // CREATE
-        const res = await axios.post(
-          `https://${process.env.SHOPIFY_STORE}/admin/api/2026-04/products.json`,
-          productPayload,
-          { headers }
-        );
-        productId = res.data.product.id;
-        console.log(`   ✅ Created: ${item.PARTDES} (${productId})`);
-      }
-
-    } catch (err) {
-      console.error(`   ❌ Failed: ${item.PARTDES}`);
-      console.error('   Status:', err.response?.status);
-      console.error('   Error:', JSON.stringify(err.response?.data, null, 2));
-    }
-
-    if (productId) {
-      // Keep Shopify images identical to Priority (add missing + delete removed)
-      await syncProductImages(token, headers, productId, item);
-    }
-
-    await new Promise(r => setTimeout(r, 500));
+  let ok = 0;
+  let failed = 0;
+  // START_FROM is 1-based product index (e.g. START_FROM=195 resumes after #194)
+  const startFrom = Math.max(1, parseInt(process.env.START_FROM || '1', 10) || 1);
+  if (startFrom > 1) {
+    console.log(`▶️ Resuming from product #${startFrom}`);
   }
 
-  console.log('\n✅ Sync complete!');
+  for (let i = startFrom - 1; i < skuRows.length; i++) {
+    const sku = skuRows[i].PARTNAME;
+    try {
+      if (qtyOnly) {
+        const existing = skuIndex.get(sku);
+        const qty =
+          skuRows[i].ITMT_BALANCE != null ? parseInt(skuRows[i].ITMT_BALANCE, 10) || 0 : 0;
+        if (!existing?.inventoryItemId) {
+          console.warn(`   ⚠️ [${i + 1}/${skuRows.length}] ${sku} missing inventory item`);
+          failed++;
+          continue;
+        }
+        if (!locationId) {
+          console.warn(`   ⚠️ [${i + 1}/${skuRows.length}] ${sku} no location — cannot set qty`);
+          failed++;
+          continue;
+        }
+        const setOk = await setShopifyInventory(
+          token,
+          existing.inventoryItemId,
+          locationId,
+          qty
+        );
+        if (setOk) {
+          console.log(`   📦 [${i + 1}/${skuRows.length}] ${sku} → ${qty}`);
+          ok++;
+        } else {
+          failed++;
+        }
+      } else {
+        const item = await getPriorityProductBySku(sku);
+        if (!item) {
+          console.warn(`   ⚠️ [${i + 1}/${skuRows.length}] ${sku} missing from Priority detail fetch`);
+          failed++;
+          continue;
+        }
+        await syncOneProduct(token, headers, skuIndex, locationId, item, i + 1, skuRows.length);
+        ok++;
+      }
+    } catch (err) {
+      failed++;
+      console.error(
+        `   ❌ [${i + 1}/${skuRows.length}] ${sku}:`,
+        err.response?.status || err.message,
+        JSON.stringify(err.response?.data || '').slice(0, 300)
+      );
+    }
+    await new Promise((r) => setTimeout(r, qtyOnly ? 150 : 300));
+  }
+
+  console.log(`\n✅ Sync complete! ok=${ok} failed=${failed}`);
 }
 
 async function main() {
@@ -311,26 +490,38 @@ async function main() {
     console.log('🔑 Getting Shopify token...');
     const token = await getShopifyToken();
 
-    console.log('📦 Fetching online products from Priority...');
-    const products = await getPriorityProducts();
-    console.log(`Found ${products.length} online products in Priority`);
+    console.log('📦 Fetching online product SKUs from Priority...');
+    const skuRows = await getPriorityProductSkus();
+    console.log(`Found ${skuRows.length} online products in Priority`);
 
     console.log('🚀 Syncing products to Shopify...');
-    await pushToShopify(token, products);
+    await pushToShopify(token, skuRows);
 
     console.log('✅ Sync complete!');
   } catch (err) {
     console.error('❌ Error:', err.message);
+    if (err.response?.data) {
+      console.error(JSON.stringify(err.response.data).slice(0, 500));
+    }
+    throw err;
   }
 }
 
 // ============================================
-// CRON - Run every hour automatically
+// Entry: ONE_SHOT=1 runs once and exits; otherwise cron every 5 minutes
 // ============================================
-console.log('⏰ Scheduler started - syncing every hour...');
-main();
-cron.schedule('*/5 * * * *', () => {
-  console.log(`🔄 Running scheduled sync at ${new Date().toLocaleString()}`);
+if (process.env.ONE_SHOT === '1') {
+  console.log('▶️ One-shot sync starting...');
+  main().then(() => process.exit(0)).catch((err) => {
+    console.error('❌ Fatal:', err.message);
+    process.exit(1);
+  });
+} else {
+  console.log('⏰ Scheduler started - syncing every 5 minutes...');
   main();
-});
+  cron.schedule('*/5 * * * *', () => {
+    console.log(`🔄 Running scheduled sync at ${new Date().toLocaleString()}`);
+    main();
+  });
+}
 
