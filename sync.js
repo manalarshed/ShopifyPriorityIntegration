@@ -1,7 +1,11 @@
 const axios = require('axios');
 const cron = require('node-cron');
+const crypto = require('crypto');
 
 require('dotenv').config();
+
+const IMAGE_SUFFIXES = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp']);
+const PRIORITY_IMAGE_ALT_PREFIX = 'pimg:';
 
 const SHOPIFY_STORE = process.env.SHOPIFY_STORE;
 const SHOPIFY_CLIENT_ID = process.env.SHOPIFY_CLIENT_ID;
@@ -78,30 +82,89 @@ async function getShopifyProductBySKU(token, sku) {
 
 function shopifyImageFilename(src) {
   const parts = (src || '').split('/');
-  return parts[parts.length - 1].split('?')[0];
+  let name = parts[parts.length - 1].split('?')[0];
+  try {
+    name = decodeURIComponent(name);
+  } catch (_) {
+    // keep raw name if decoding fails
+  }
+  return name;
+}
+
+function normalizeBase64(base64String) {
+  return String(base64String || '').replace(/^data:image\/\w+;base64,/, '');
+}
+
+function imageContentHash(base64String) {
+  return crypto
+    .createHash('sha256')
+    .update(normalizeBase64(base64String))
+    .digest('hex')
+    .slice(0, 16);
+}
+
+function priorityImageAlt(hash) {
+  return `${PRIORITY_IMAGE_ALT_PREFIX}${hash}`;
+}
+
+function hashFromShopifyAlt(alt) {
+  const value = String(alt || '');
+  if (!value.startsWith(PRIORITY_IMAGE_ALT_PREFIX)) return null;
+  return value.slice(PRIORITY_IMAGE_ALT_PREFIX.length) || null;
+}
+
+function sanitizeFilenamePart(value) {
+  const cleaned = String(value || '')
+    .replace(/[^\w.\-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return cleaned || 'file';
+}
+
+/** Skip inactive / non-image Priority attachments that should not appear on the store. */
+function isActivePriorityImageFile(file) {
+  if (!file || !file.EXTFILENAME) return false;
+  if (String(file.ACTIVEFLAG || '').toUpperCase() === 'N') return false;
+  if (String(file.NOSEND || '').toUpperCase() === 'Y') return false;
+  const ext = String(file.SUFFIX || 'jpg').replace(/^\./, '').toLowerCase();
+  return IMAGE_SUFFIXES.has(ext);
 }
 
 /** Build the exact image set Priority wants on Shopify for this product. */
 function expectedImagesFromPriority(item) {
-  const expected = []; // { filename, base64 }
+  const expected = []; // { filename, base64, hash, alt }
 
   if (item.EXTFILENAME) {
+    const hash = imageContentHash(item.EXTFILENAME);
     expected.push({
       filename: `${item.PARTNAME}.jpg`,
       base64: item.EXTFILENAME,
+      hash,
+      alt: priorityImageAlt(hash),
     });
   }
 
   for (const file of item.PARTEXTFILE_SUBFORM || []) {
-    if (!file.EXTFILENAME) continue;
-    const ext = file.SUFFIX || 'jpg';
+    if (!isActivePriorityImageFile(file)) continue;
+    const ext = String(file.SUFFIX || 'jpg').replace(/^\./, '').toLowerCase();
+    const hash = imageContentHash(file.EXTFILENAME);
+    const label = sanitizeFilenamePart(
+      file.EXTFILEDES || file.EXTFILENUM || file.NUMBER || 'file'
+    );
     expected.push({
-      filename: `${item.PARTNAME}_${file.EXTFILEDES}.${ext}`,
+      filename: `${item.PARTNAME}_${label}.${ext}`,
       base64: file.EXTFILENAME,
+      hash,
+      alt: priorityImageAlt(hash),
     });
   }
 
-  return expected;
+  // Same binary twice in Priority should only create one Shopify image
+  const seen = new Set();
+  return expected.filter((image) => {
+    if (seen.has(image.hash)) return false;
+    seen.add(image.hash);
+    return true;
+  });
 }
 
 async function deleteShopifyImage(token, productId, imageId, filename) {
@@ -118,10 +181,10 @@ async function deleteShopifyImage(token, productId, imageId, filename) {
   }
 }
 
-async function uploadBase64ImageToShopify(token, base64String, filename, productId) {
+async function uploadBase64ImageToShopify(token, base64String, filename, productId, alt) {
   try {
     // Remove data URI prefix if present (e.g. "data:image/jpeg;base64,")
-    const base64Data = base64String.replace(/^data:image\/\w+;base64,/, '');
+    const base64Data = normalizeBase64(base64String);
 
     const response = await axios.post(
       `https://${process.env.SHOPIFY_STORE}/admin/api/2026-04/products/${productId}/images.json`,
@@ -129,6 +192,7 @@ async function uploadBase64ImageToShopify(token, base64String, filename, product
         image: {
           attachment: base64Data,  // Shopify accepts base64 directly!
           filename: filename,
+          alt: alt || '',
         }
       },
       {
@@ -150,8 +214,10 @@ async function uploadBase64ImageToShopify(token, base64String, filename, product
 
 /**
  * Make Shopify images match Priority exactly:
+ * - ignore inactive Priority attachments
+ * - identify images by content hash (stored in image alt)
+ * - delete any Shopify image Priority no longer has (including old filename-only leftovers)
  * - upload any Priority image missing in Shopify
- * - delete any Shopify image that Priority no longer has
  */
 async function syncProductImages(token, headers, productId, item) {
   let existingImages = [];
@@ -163,6 +229,8 @@ async function syncProductImages(token, headers, productId, item) {
     existingImages = (imgRes.data.images || []).map((img) => ({
       id: img.id,
       filename: shopifyImageFilename(img.src),
+      alt: img.alt || '',
+      hash: hashFromShopifyAlt(img.alt),
     }));
     console.log(
       `   🖼️ Existing Shopify images: ${existingImages.map((i) => i.filename).join(', ') || 'none'}`
@@ -173,13 +241,24 @@ async function syncProductImages(token, headers, productId, item) {
   }
 
   const expected = expectedImagesFromPriority(item);
-  const expectedFilenames = new Set(expected.map((e) => e.filename));
+  const expectedHashes = new Set(expected.map((e) => e.hash));
   console.log(
     `   🖼️ Priority images: ${expected.map((e) => e.filename).join(', ') || 'none'}`
   );
 
-  // 1) Delete Shopify images that are not in Priority anymore
-  const stale = existingImages.filter((img) => !expectedFilenames.has(img.filename));
+  // 1) Keep only Shopify images whose content hash is still in Priority.
+  // Legacy images without a pimg: alt are treated as stale so deleted Priority
+  // photos (and replaced same-name photos) actually disappear from the store.
+  const keptHashes = new Set();
+  const stale = [];
+  for (const img of existingImages) {
+    if (img.hash && expectedHashes.has(img.hash)) {
+      keptHashes.add(img.hash);
+    } else {
+      stale.push(img);
+    }
+  }
+
   if (stale.length === 0) {
     console.log('   ✅ No stale Shopify images to remove');
   } else {
@@ -190,26 +269,27 @@ async function syncProductImages(token, headers, productId, item) {
     }
   }
 
-  // 2) Upload Priority images that Shopify is missing
-  const remainingFilenames = new Set(
-    existingImages
-      .filter((img) => expectedFilenames.has(img.filename))
-      .map((img) => img.filename)
-  );
-
   if (expected.length === 0) {
     console.log('   ⚠️ Priority has no images for this product');
     return;
   }
 
+  // 2) Upload Priority images Shopify does not already have (by content hash)
   for (let i = 0; i < expected.length; i++) {
-    const { filename, base64 } = expected[i];
-    if (remainingFilenames.has(filename)) {
+    const { filename, base64, hash, alt } = expected[i];
+    if (keptHashes.has(hash)) {
       console.log(`   ⏭️ Image already exists, skipping: ${filename}`);
       continue;
     }
     console.log(`   🖼️ Uploading image ${i + 1}/${expected.length}: ${filename}`);
-    await uploadBase64ImageToShopify(token, base64, filename, productId);
+    const uploaded = await uploadBase64ImageToShopify(
+      token,
+      base64,
+      filename,
+      productId,
+      alt
+    );
+    if (uploaded) keptHashes.add(hash);
     await new Promise((r) => setTimeout(r, 300));
   }
 }
