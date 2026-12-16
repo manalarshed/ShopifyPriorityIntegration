@@ -166,29 +166,33 @@ function shopifyImageFilename(src) {
   return parts[parts.length - 1].split('?')[0];
 }
 
-/** Shopify CDN renames uploads (spaces → underscores). Match that exactly. */
-function sanitizeImageFilename(name) {
-  return String(name || '').replace(/\s+/g, '_');
-}
-
-/** Build the exact image set Priority wants on Shopify for this product. */
+/**
+ * Build safe Shopify filenames we fully control.
+ * Using Priority EXTFILEDES caused duplicates + Shopify renames
+ * (parens → _, Hebrew truncated, UUID suffixes) so old extras stayed visible.
+ */
 function expectedImagesFromPriority(item) {
   const expected = []; // { filename, base64 }
+  const seen = new Set();
 
   if (item.EXTFILENAME) {
-    expected.push({
-      filename: sanitizeImageFilename(`${item.PARTNAME}.jpg`),
-      base64: item.EXTFILENAME,
-    });
+    const filename = `${item.PARTNAME}.jpg`;
+    expected.push({ filename, base64: item.EXTFILENAME });
+    seen.add(filename);
   }
 
+  let idx = 1;
   for (const file of item.PARTEXTFILE_SUBFORM || []) {
     if (!file.EXTFILENAME) continue;
-    const ext = file.SUFFIX || 'jpg';
-    expected.push({
-      filename: sanitizeImageFilename(`${item.PARTNAME}_${file.EXTFILEDES}.${ext}`),
-      base64: file.EXTFILENAME,
-    });
+    const ext = String(file.SUFFIX || 'jpg').replace(/^\./, '').toLowerCase() || 'jpg';
+    let filename = `${item.PARTNAME}_${idx}.${ext}`;
+    while (seen.has(filename)) {
+      idx += 1;
+      filename = `${item.PARTNAME}_${idx}.${ext}`;
+    }
+    seen.add(filename);
+    expected.push({ filename, base64: file.EXTFILENAME });
+    idx += 1;
   }
 
   return expected;
@@ -253,7 +257,7 @@ async function syncProductImages(token, headers, productId, item) {
     );
     existingImages = (imgRes.data.images || []).map((img) => ({
       id: img.id,
-      filename: sanitizeImageFilename(shopifyImageFilename(img.src)),
+      filename: shopifyImageFilename(img.src),
     }));
     console.log(
       `   🖼️ Existing Shopify images: ${existingImages.map((i) => i.filename).join(', ') || 'none'}`
