@@ -170,20 +170,28 @@ function shopifyImageFilename(src) {
  * Build safe Shopify filenames we fully control.
  * Using Priority EXTFILEDES caused duplicates + Shopify renames
  * (parens → _, Hebrew truncated, UUID suffixes) so old extras stayed visible.
+ *
+ * When PARTEXTFILE_SUBFORM has images, skip EXTFILENAME (often an old
+ * warehouse/inventory shot with chalkboard) so only marketing images go live.
  */
 function expectedImagesFromPriority(item) {
   const expected = []; // { filename, base64 }
   const seen = new Set();
+  const additional = (item.PARTEXTFILE_SUBFORM || []).filter((f) => f?.EXTFILENAME);
+  const useMain = Boolean(item.EXTFILENAME) && additional.length === 0;
 
-  if (item.EXTFILENAME) {
+  if (useMain) {
     const filename = `${item.PARTNAME}.jpg`;
     expected.push({ filename, base64: item.EXTFILENAME });
     seen.add(filename);
+  } else if (item.EXTFILENAME && additional.length > 0) {
+    console.log(
+      `   ⏭️ Skipping Priority main/warehouse image — using ${additional.length} gallery image(s)`
+    );
   }
 
   let idx = 1;
-  for (const file of item.PARTEXTFILE_SUBFORM || []) {
-    if (!file.EXTFILENAME) continue;
+  for (const file of additional) {
     const ext = String(file.SUFFIX || 'jpg').replace(/^\./, '').toLowerCase() || 'jpg';
     let filename = `${item.PARTNAME}_${idx}.${ext}`;
     while (seen.has(filename)) {
